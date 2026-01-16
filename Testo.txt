@@ -1,0 +1,156 @@
+from flask import Flask, request, redirect, url_for, render_template_string, session, send_file, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from flask_mail import Mail, Message
+from flask_socketio import SocketIO, emit, join_room, leave_room
+import datetime
+import io
+import a38
+import requests
+import face_recognition
+import cv2
+import numpy as np
+import pickle
+import os
+import openai
+import base64
+from werkzeug.utils import secure_filename
+
+app = Flask(__name__, static_url_path='/static')
+app.secret_key = 'supersecretkey'
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///orders.db'
+app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['MAIL_SERVER'] = 'smtp.example.com'
+app.config['MAIL_PORT'] = 587
+app.config['MAIL_USERNAME'] = 'user'
+app.config['MAIL_PASSWORD'] = 'pass'
+app.config['MAIL_USE_TLS'] = True
+app.config['MAIL_USE_SSL'] = False
+db = SQLAlchemy(app)
+mail = Mail(app)
+socketio = SocketIO(app)
+
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+FACE_ENC_FILE = 'admin_faces.pickle'
+OPENAI_API_KEY = 'your_openai_key'
+openai.api_key = OPENAI_API_KEY
+ADMIN_EMAIL = 'admin@example.com'
+ADMIN_PHONE = '+1234567890'
+
+APP_NAME = 'Base Pizza'
+LOGO = '<img src="/static/logo.png" alt="La Canzanese Logo" width="100">'
+
+# Modelli DB
+class Admin(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password = db.Column(db.String(120), nullable=False)
+    pin = db.Column(db.String(4))
+
+class Customer(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    phone = db.Column(db.String(20), nullable=False)
+    company = db.Column(db.String(100))
+    address = db.Column(db.String(200))
+    vat = db.Column(db.String(20))
+    sdi_code = db.Column(db.String(7))
+    iva_rate = db.Column(db.Float, default=0.04)
+
+class Article(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_name = db.Column(db.String(100), nullable=False)
+    company_code = db.Column(db.String(50), nullable=False)
+
+class Order(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
+    article_id = db.Column(db.Integer, db.ForeignKey('article.id'))
+    details = db.Column(db.Text, nullable=False)
+    payment_method = db.Column(db.String(50), nullable=False)
+    price = db.Column(db.Float, default=0.0)
+    timestamp = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+
+class Recommendation(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    file_path = db.Column(db.String(200), nullable=False)
+    type = db.Column(db.String(10))  # 'photo' or 'video'
+
+class CustomerMedia(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
+    file_path = db.Column(db.String(200), nullable=False)
+    timestamp = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+
+class Message(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
+    sender = db.Column(db.String(10))  # 'admin' or 'customer'
+    content = db.Column(db.Text, nullable=False)
+    file_path = db.Column(db.String(200))
+    timestamp = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+
+# Crea DB
+with app.app_context():
+    db.create_all()
+    if not Admin.query.first():
+        admin = Admin(email='admin@example.com', password='adminpass')
+        db.session.add(admin)
+        db.session.commit()
+
+# PWA Head
+PWA_HEAD = '''
+<head>
+    <link rel="manifest" href="/manifest.json">
+    <script>
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/service-worker.js');
+        }
+    </script>
+</head>
+'''
+
+# Template con PWA_HEAD (adatta tutti)
+LOGIN_HTML = PWA_HEAD + LOGO + f'<h1>{APP_NAME}</h1>' + '''
+<form method="post">
+    <h2>Admin</h2>
+    <label>Email: <input name="email"></label>
+    <label>Password: <input name="password" type="password"></label>
+    <button type="submit" name="type" value="admin">Accedi</button>
+    <button type="button" onclick="faceLogin()">Accedi con Faccia</button>
+    <video id="video" width="320" height="240" autoplay></video>
+    <canvas id="canvas" width="320" height="240" style="display:none;"></canvas>
+    <label>PIN: <input name="pin" type="password" maxlength="4"></label>
+    <button type="submit" name="type" value="pin">Accedi con PIN</button>
+</form>
+<h2>Cliente</h2>
+<label>Nome: <input name="name"></label>
+<label>Telefono: <input name="phone"></label>
+<button type="submit" name="type" value="customer">Accedi</button>
+<a href="/recommendations">Consigli</a>
+<script>/* faceLogin script */</script>
+'''
+
+# ... (tutti gli altri template, route, socketio come nelle versioni precedenti)
+
+@app.route('/manifest.json')
+def manifest():
+    return {
+        "name": "Base Pizza",
+        "short_name": "BP",
+        "icons": [{"src": "/static/logo.png", "sizes": "192x192", "type": "image/png"}],
+        "start_url": "/",
+        "display": "standalone",
+        "theme_color": "#ffffff",
+        "background_color": "#ffffff"
+    }
+
+@app.route('/service-worker.js')
+def service_worker():
+    return '''
+    self.addEventListener('install', e => {});
+    self.addEventListener('fetch', e => {});
+    ''', 200, {'Content-Type': 'application/javascript'}
+
+if __name__ == '__main__':
+    socketio.run(app, debug=True)
